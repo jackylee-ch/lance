@@ -1259,7 +1259,10 @@ impl WorkingManifest {
         Ok(id)
     }
 
-    pub(super) fn resolve_fragment(&self, reference: Ref) -> Result<u64> {
+    /// Resolve an action reference to its physical fragment id. A committed id
+    /// must be within the read version's high-water mark. A local token must
+    /// have been allocated by an earlier action in this working manifest.
+    pub fn resolve_fragment(&self, reference: Ref) -> Result<u64> {
         match reference {
             Ref::Committed(id) => {
                 if self.read_marks.fragment.is_none_or(|mark| id > mark) {

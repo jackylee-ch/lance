@@ -53,6 +53,7 @@ pub struct UncommittedDelete {
 async fn apply_deletions(
     dataset: &Dataset,
     removed_row_addrs: &RoaringTreemap,
+    read_version: u64,
 ) -> Result<(Vec<Fragment>, Vec<u64>)> {
     let bitmaps = Arc::new(removed_row_addrs.bitmaps().collect::<BTreeMap<_, _>>());
 
@@ -65,13 +66,16 @@ async fn apply_deletions(
     let mut updated_fragments = Vec::new();
     let mut removed_fragments = Vec::new();
 
-    let mut stream = futures::stream::iter(dataset.get_fragments())
+    let mut stream = futures::stream::iter(dataset.table_view().to_table().get_fragments())
         .map(move |fragment| {
             let bitmaps_ref = bitmaps.clone();
             async move {
                 let fragment_id = fragment.id();
                 if let Some(bitmap) = bitmaps_ref.get(&(fragment_id as u32)) {
-                    match fragment.extend_deletions(*bitmap).await {
+                    match fragment
+                        .extend_deletions_at_version(*bitmap, read_version)
+                        .await
+                    {
                         Ok(Some(new_fragment)) => {
                             Ok(FragmentChange::Modified(Box::new(new_fragment.into())))
                         }
@@ -206,13 +210,22 @@ impl DeleteBuilder {
     /// # }
     /// ```
     pub async fn execute_uncommitted(self) -> Result<UncommittedDelete> {
+        self.prepare_uncommitted(None).await
+    }
+
+    /// A private snapshot pins its publication and writes deletion files against
+    /// the original committed version. It does not need row-level rebase data.
+    pub(crate) async fn prepare_uncommitted(
+        self,
+        pinned_version: Option<u64>,
+    ) -> Result<UncommittedDelete> {
         let scope = OperationScope::start(ObservedOperation::Delete, || None)?;
         let job = DeleteJob {
             dataset: self.dataset,
             filter: self.filter,
         };
         let stage = scope.stages().start("execute");
-        let data = job.execute_impl().await?;
+        let data = job.prepare_deletions(pinned_version).await?;
         stage.complete();
         let DeleteData {
             updated_fragments,
@@ -270,13 +283,8 @@ impl DeleteJob {
         };
         Transaction::new(dataset.manifest.version, operation, None)
     }
-}
 
-impl RetryExecutor<Dataset> for DeleteJob {
-    type Data = DeleteData;
-    type Result = DeleteResult;
-
-    async fn execute_impl(&self) -> Result<Self::Data> {
+    async fn prepare_deletions(&self, pinned_version: Option<u64>) -> Result<DeleteData> {
         // Create a single scanner for the entire dataset
         let mut scanner = self.dataset.scan();
         scanner.with_row_id().project(&[ROW_ID])?;
@@ -306,12 +314,14 @@ impl RetryExecutor<Dataset> for DeleteJob {
                     Expr::Literal(ScalarValue::Boolean(Some(true)), _)
                 ) {
                     // Predicate evaluated to true - delete all fragments
-                    let fragments = self.dataset.get_fragments();
-                    let num_deleted_rows: u64 = fragments
+                    let num_deleted_rows = self.dataset.count_all_rows().await? as u64;
+                    let deleted_fragment_ids = self
+                        .dataset
+                        .manifest
+                        .fragments
                         .iter()
-                        .map(|f| f.metadata().num_rows().unwrap_or(0) as u64)
-                        .sum();
-                    let deleted_fragment_ids = fragments.iter().map(|f| f.id() as u64).collect();
+                        .map(|f| f.id)
+                        .collect();
 
                     // When deleting everything, we don't have specific row addresses,
                     // so better not to emit affected rows.
@@ -338,16 +348,14 @@ impl RetryExecutor<Dataset> for DeleteJob {
                     let row_id_index = get_row_id_index(&self.dataset).await?;
                     let removed_row_addrs = removed_row_ids.row_addrs(row_id_index.as_deref())?;
 
+                    let read_version = pinned_version.unwrap_or_else(|| self.dataset.version_id());
                     let (fragments, deleted_ids) =
-                        apply_deletions(&self.dataset, &removed_row_addrs).await?;
+                        apply_deletions(&self.dataset, &removed_row_addrs, read_version).await?;
                     let num_deleted_rows = removed_row_addrs.len();
-                    let affected_rows = RowAddrTreeMap::from(removed_row_addrs.as_ref().clone());
-                    (
-                        fragments,
-                        deleted_ids,
-                        Some(affected_rows),
-                        num_deleted_rows,
-                    )
+                    let affected_rows = pinned_version
+                        .is_none()
+                        .then(|| RowAddrTreeMap::from(removed_row_addrs.into_owned()));
+                    (fragments, deleted_ids, affected_rows, num_deleted_rows)
                 }
             } else {
                 // No filter was applied - this shouldn't happen but treat as delete nothing
@@ -360,6 +368,15 @@ impl RetryExecutor<Dataset> for DeleteJob {
             affected_rows,
             num_deleted_rows,
         })
+    }
+}
+
+impl RetryExecutor<Dataset> for DeleteJob {
+    type Data = DeleteData;
+    type Result = DeleteResult;
+
+    async fn execute_impl(&self) -> Result<Self::Data> {
+        self.prepare_deletions(None).await
     }
 
     async fn commit(&self, dataset: Arc<Dataset>, data: Self::Data) -> Result<Self::Result> {

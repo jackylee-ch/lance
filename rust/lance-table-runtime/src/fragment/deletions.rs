@@ -16,6 +16,19 @@ impl FileFragment {
         self,
         new_deletions: impl IntoIterator<Item = u32>,
     ) -> Result<Option<Self>> {
+        let read_version = self.table().version_id();
+        self.extend_deletions_at_version(new_deletions, read_version)
+            .await
+    }
+
+    /// Merge offsets read from a private snapshot into a deletion file belonging
+    /// to the committed version on which its transaction is pinned.
+    #[doc(hidden)]
+    pub async fn extend_deletions_at_version(
+        self,
+        new_deletions: impl IntoIterator<Item = u32>,
+        read_version: u64,
+    ) -> Result<Option<Self>> {
         let mut deletion_vector = self
             .get_deletion_vector()
             .await?
@@ -25,13 +38,21 @@ impl FileFragment {
 
         deletion_vector.extend(new_deletions);
 
-        self.write_deletions(deletion_vector).await
+        self.write_deletions_at_version(deletion_vector, read_version)
+            .await
     }
 
     #[doc(hidden)]
-    pub async fn write_deletions(
+    pub async fn write_deletions(self, deletion_vector: DeletionVector) -> Result<Option<Self>> {
+        let read_version = self.table().version_id();
+        self.write_deletions_at_version(deletion_vector, read_version)
+            .await
+    }
+
+    async fn write_deletions_at_version(
         mut self,
         deletion_vector: DeletionVector,
+        read_version: u64,
     ) -> Result<Option<Self>> {
         let physical_rows = self.physical_rows().await?;
         // Check every offset, not just vectors as long as the fragment: a short
@@ -61,7 +82,7 @@ impl FileFragment {
         let deletion_file = write_deletion_file(
             &self.table().state.base,
             self.metadata().id,
-            self.table().version_id(),
+            read_version,
             &deletion_vector,
             self.table().state.object_store.as_ref(),
             inline_deletions_max_bytes(self.table().manifest())?,

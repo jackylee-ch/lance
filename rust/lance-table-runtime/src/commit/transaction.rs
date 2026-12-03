@@ -615,7 +615,7 @@ async fn commit_transaction_inner(
                     expected_version,
                     format!(
                         "latest version advanced from the expected {expected_version} to {} \
-                         before the conditional restore could commit",
+                         before the conditional commit could publish",
                         latest_manifest.version
                     )
                     .into(),

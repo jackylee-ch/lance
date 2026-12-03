@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Append-only staged transactions.
+//! Single-table staged transactions.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,15 +14,19 @@ use lance_table::format::{
     DataFile, Fragment, IndexMetadata, Manifest, RowIdMeta, is_detached_version,
 };
 use lance_table::io::commit::{CommitHandler, ManifestLocation};
+use lance_table::io::deletion::relative_deletion_file_path;
 use lance_table::rowids::read_row_ids;
 use lance_table::transaction::action::{
     Action, AddDataFile, AddFragment, AddFragmentParts, CompositeOperation, FieldRef, Ref,
-    UserStep, WorkingManifest,
+    RemoveFragment, SetDeletionFile, UserStep, WorkingManifest,
 };
 use uuid::Uuid;
 
 use super::transaction::{Operation, Transaction};
-use super::{CommitBuilder, InsertBuilder, ManifestBuildConfig, Scanner, WriteMode, WriteParams};
+use super::{
+    CommitBuilder, DeleteBuilder, InsertBuilder, ManifestBuildConfig, Scanner, WriteMode,
+    WriteParams,
+};
 use crate::datatypes::Schema;
 use crate::index::loading::load_all_indices;
 use crate::{Dataset, Error, Result};
@@ -38,19 +42,19 @@ use crate::{Dataset, Error, Result};
 /// or manifest copied from the snapshot keeps this version, so commit rejects it.
 pub const STAGED_VERSION: u64 = u64::MAX;
 
-/// An experimental append transaction committed as one dataset version.
+/// An experimental transaction that publishes appends and predicate deletes as one dataset version.
 ///
-/// Each append sees the base plus the appends before it. Appends that have not
-/// been scanned can rebase over concurrent commits, though a concurrent legacy
+/// Each scan or delete sees the base and the changes staged before it.
+/// Blind appends can rebase over concurrent commits, though a concurrent legacy
 /// `Append` still conflicts until `CompositeOperation` rebases over it.
-/// [`Self::scan`] pins the
+/// A successful [`Self::delete`] or a [`Self::scan`] pins the
 /// base, and [`Self::commit`] then requires that version to still be the
 /// latest, so the row ids and addresses the scanner returned stay valid. That
-/// commit gets one attempt. A commit with no staged appends returns the base
+/// commit gets one attempt. A commit with no staged changes returns the base
 /// snapshot and does not check for a newer version. Retries reuse the files
 /// already written.
 ///
-/// A failed append leaves the previous snapshot in place. Aborting or dropping
+/// A failed append or delete leaves the previous snapshot in place. Aborting or dropping
 /// the transaction deletes nothing, so an earlier scanner can finish. Nothing
 /// protects the uncommitted files from cleanup. `delete_unverified` removes
 /// them, and any cleanup removes a staged file older than seven days. A later
@@ -84,8 +88,8 @@ pub struct StagedTransaction {
 /// Publication options for a [`StagedTransaction`].
 ///
 /// Retry settings apply only while the transaction can rebase over concurrent
-/// commits. After [`StagedTransaction::scan`] has pinned the base, publication
-/// gets one attempt.
+/// commits. After [`StagedTransaction::scan`] or a successful
+/// [`StagedTransaction::delete`] has pinned the base, publication gets one attempt.
 pub struct StagedCommitBuilder {
     transaction: StagedTransaction,
     commit: CommitBuilder<'static>,
@@ -130,7 +134,7 @@ impl StagedCommitBuilder {
         self
     }
 
-    /// Publish every staged append as one version.
+    /// Publish all staged changes as one version.
     ///
     /// See [`StagedTransaction::commit`] for a transaction with no staged
     /// writes, and for a commit whose outcome is unknown.
@@ -217,7 +221,7 @@ impl Dataset {
         dataset
     }
 
-    /// Begin an experimental append transaction from this committed version.
+    /// Begin an experimental staged transaction from this committed version.
     ///
     /// See [`StagedTransaction`].
     pub async fn begin_transaction(&self) -> Result<StagedTransaction> {
@@ -294,6 +298,83 @@ impl StagedTransaction {
         let dataset = self.staged_dataset()?;
         self.state.requires_original_version = true;
         Ok(dataset.scan())
+    }
+
+    /// Delete rows matching a SQL predicate from the transaction's current snapshot.
+    ///
+    /// Returns the number of rows removed, including matches in earlier appends.
+    /// A successful predicate pins any subsequent publication to the original
+    /// version, even when it matches no rows. Scanners opened before this step
+    /// continue reading their original snapshot.
+    ///
+    /// ```
+    /// # use arrow_array::RecordBatch;
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(dataset: &Dataset, batches: Vec<RecordBatch>) -> Result<()> {
+    /// let mut tx = dataset.begin_transaction().await?;
+    /// tx.append(batches).await?;
+    /// let removed = tx.delete("id = 11").await?;
+    /// let published = tx.commit().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn delete(&mut self, predicate: impl Into<String>) -> Result<u64> {
+        let snapshot = self.staged_dataset()?;
+        let prepared = DeleteBuilder::new(snapshot, predicate)
+            .prepare_uncommitted(Some(self.base_version()))
+            .await?;
+        let Operation::Delete {
+            updated_fragments,
+            deleted_fragment_ids,
+            predicate,
+        } = prepared.transaction.operation
+        else {
+            return Err(Error::internal(
+                "Uncommitted predicate delete returned a different operation",
+            ));
+        };
+        if !updated_fragments.is_empty() || !deleted_fragment_ids.is_empty() {
+            let mut minted = HashMap::with_capacity(self.state.next_local_fragment_id as usize);
+            for token in 0..self.state.next_local_fragment_id {
+                let reference = Ref::Local(token);
+                minted.insert(self.state.working.resolve_fragment(reference)?, reference);
+            }
+            let reference = |id| minted.get(&id).copied().unwrap_or(Ref::Committed(id));
+            let mut actions =
+                Vec::with_capacity(updated_fragments.len() + deleted_fragment_ids.len());
+            for fragment in updated_fragments {
+                let id = fragment.id;
+                let target = reference(id);
+                let mut file = fragment.deletion_file.ok_or_else(|| {
+                    Error::internal(format!(
+                        "Predicate delete produced no deletion file for updated fragment {id}"
+                    ))
+                })?;
+                // A derived filename contains the physical id observed during the scan.
+                // An action referring to a local fragment must carry the written path.
+                if target.local().is_some() && !file.is_inline() && file.path.is_none() {
+                    file.path = Some(relative_deletion_file_path(id, &file));
+                }
+                let base = file
+                    .base_id
+                    .take()
+                    .map(|base| Ref::Committed(u64::from(base)));
+                actions.push(Action::SetDeletionFile(SetDeletionFile::try_new_unchecked(
+                    target, file, base, true,
+                )?));
+            }
+            actions.extend(
+                deleted_fragment_ids
+                    .into_iter()
+                    .map(|id| Action::RemoveFragment(RemoveFragment::new(reference(id)))),
+            );
+            let step = UserStep::new(format!("delete where {predicate}"), actions);
+            self.state.working = self.state.working.apply_step_checked(&step)?;
+            self.state.steps.push(step);
+            self.state.staged_dataset = None;
+        }
+        self.state.requires_original_version = true;
+        Ok(prepared.num_deleted_rows)
     }
 
     /// Append batches.
@@ -435,9 +516,9 @@ impl StagedTransaction {
         }
     }
 
-    /// Publish every append as one version.
+    /// Publish all staged changes as one version.
     ///
-    /// The transaction is consumed on failure. No staged appends returns the
+    /// The transaction is consumed on failure. No staged changes returns the
     /// original snapshot, including after a scan or a concurrent commit.
     pub async fn commit(self) -> Result<Dataset> {
         self.commit_with().execute().await
